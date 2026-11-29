@@ -1,6 +1,6 @@
 import type { Request, Response } from "express";
 import { z } from "zod";
-import { createExpenseService, getExpensesByUserId,updateExpenseService, deleteExpenseService } from "../services/expense.services.js";
+import { createExpenseService, getExpensesByUserId,updateExpenseService, deleteExpenseService,getDashboardService } from "../services/expense.services.js";
 
 const createExpenseSchema = z.object({
   title: z.string().trim().min(1).max(150),
@@ -94,6 +94,36 @@ export async function getExpense(
   }
 
 
+}
+
+
+export async function getDashboardData(req:Request,res: Response):Promise<void> {
+
+   if(!req.auth){
+      res.status(401).json({
+        messsage:"Authentication is Required"
+      })
+      return;
+
+   }
+
+  try {
+
+     const expenses = await getDashboardService(req.auth.sub);
+
+     res.status(200).json({
+      message: "Dashboard Data fetched successfully",
+      expenses,
+     })
+    
+  } catch (error) {
+    console.error("Get Dashboard Error",error)
+    res.status(500).json({
+      message:"Failed to Fetch Dashboard Data"
+    })
+    
+  }
+  
 }
 
 

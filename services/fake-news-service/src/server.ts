@@ -2,6 +2,7 @@ import dotenv from "dotenv";
 import app from "./app.js";
 import { connectDB } from "./config/db.js";
 import { initializeLLM } from "./rag/llm.service.js";
+import { startExpenseCategoryWorker } from "./workers/expense-category.worker.js";
 
 dotenv.config();
 
@@ -12,6 +13,9 @@ async function StartServer() {
     // Step 1: Connect PostgreSQL
     await connectDB();
     console.log("PostgreSQL connected");
+
+    // Start RabbitMQ consumer
+    await startExpenseCategoryWorker();
 
     // Step 2: Start Express server
     app.listen(PORT, () => {

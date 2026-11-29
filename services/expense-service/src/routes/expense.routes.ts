@@ -2,7 +2,7 @@ import { Router } from "express";
 
 import { authenticate } from "../middleware/authenticate.js";
 import { authorizePermissions } from "../middleware/authorize.js";
-import { createExpense, getExpense, updateExpense, deleteExpense } from "../controllers/expense.controller.js";
+import { createExpense, getExpense, updateExpense, deleteExpense , getDashboardData} from "../controllers/expense.controller.js";
 import { createIncome, getIncome, updateIncome , deleteIncome} from "../controllers/income.controller.js";
 import { getMonthlyExpenseReport } from "../controllers/expense-report.controller.js";
 
@@ -72,6 +72,13 @@ router.get(
   authenticate,
   authorizePermissions("expenses:read"),
   getMonthlyExpenseReport
+);
+
+router.get(
+  "/dashboard",
+  authenticate,
+  authorizePermissions("expenses:read"),
+  getDashboardData
 );
 
 

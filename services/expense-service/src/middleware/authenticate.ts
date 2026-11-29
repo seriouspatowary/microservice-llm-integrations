@@ -3,6 +3,7 @@ import jwt from "jsonwebtoken";
 
 export interface AuthUser {
   sub: string;
+  name:string;
   email: string;
   roles: string[];
   permissions: string[];
@@ -64,6 +65,7 @@ export function authenticate(
 
     req.auth = {
       sub: decoded.sub,
+      name:decoded.name,
       email: decoded.email,
       roles: decoded.roles as string[],
       permissions: decoded.permissions as string[],

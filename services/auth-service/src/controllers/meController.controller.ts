@@ -13,6 +13,7 @@ export function meController(req: Request, res: Response): void {
     message: "User profile fetched successfully",
     user: {
       id: req.auth.sub,
+      name:req.auth.name,
       email: req.auth.email,
       roles: req.auth.roles,
       permissions: req.auth.permissions,

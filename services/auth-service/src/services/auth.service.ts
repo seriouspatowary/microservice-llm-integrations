@@ -138,6 +138,7 @@ export async function loginUser(email: string, password: string) {
   const accessToken = generateAccessToken({
     sub: user.id,
     email: user.email,
+    name:user.name,
     roles: access.roles,
     permissions: access.permissions,
   });
@@ -249,6 +250,7 @@ export async function refreshUser(refreshToken: string) {
 
     const accessToken = generateAccessToken({
       sub: user.id,
+      name:user.name,
       email: user.email,
       roles,
       permissions,
