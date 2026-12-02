@@ -166,15 +166,19 @@ export async function refreshController(req:Request,res: Response):Promise<void>
   
 }
 
-
 export async function logoutController(
   req: Request,
   res: Response
 ): Promise<void> {
   const refreshToken = req.cookies?.refreshToken;
 
+  res.setHeader("Cache-Control", "no-store");
+
   try {
-    if (typeof refreshToken === "string" && refreshToken.length > 0) {
+    if (
+      typeof refreshToken === "string" &&
+      refreshToken.length > 0
+    ) {
       await logoutUser(refreshToken);
     }
 
@@ -188,7 +192,10 @@ export async function logoutController(
     res.status(200).json({
       message: "Logged out successfully",
     });
-  } catch {
+
+  } catch (error) {
+    console.error("Logout failed:", error);
+
     res.status(500).json({
       message: "Unable to complete logout",
     });

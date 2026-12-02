@@ -19,6 +19,7 @@ export interface AccessTokenPayload {
   email: string;
   roles: string[];
   permissions: string[];
+  sid: string;
 }
 
 export const ACCESS_TOKEN_EXPIRY = "5m";

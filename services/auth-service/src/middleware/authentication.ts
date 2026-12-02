@@ -1,13 +1,15 @@
 import type { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
+import { validateSession } from "../services/session.service.js";
 
 export interface AuthUser {
   sub: string;
-  name:string;
+  name: string;
   email: string;
   roles: string[];
   permissions: string[];
   jti: string;
+  sid: string;
 }
 
 declare global {
@@ -26,11 +28,12 @@ if (!JWT_ACCESS_SECRET || JWT_ACCESS_SECRET.length < 32) {
   );
 }
 
-export function authenticate(
+export async function authenticate(
   req: Request,
   res: Response,
   next: NextFunction
-): void {
+): Promise<void> {
+
   const authHeader = req.headers.authorization;
 
   if (!authHeader?.startsWith("Bearer ")) {
@@ -51,47 +54,17 @@ export function authenticate(
     return;
   }
 
+  let decoded: string | jwt.JwtPayload;
+
+  /* ---------------- JWT VALIDATION ---------------- */
+
   try {
-    const decoded = jwt.verify(token, JWT_ACCESS_SECRET, {
+    decoded = jwt.verify(token, JWT_ACCESS_SECRET, {
       issuer: "auth-service",
       audience: "microservices",
       algorithms: ["HS256"],
-      maxAge: "5m",
+      maxAge: "10m",
     });
-
-    // Validate token payload
-    if (
-      typeof decoded === "string" ||
-      decoded.tokenType !== "access" ||
-      typeof decoded.exp !== "number" ||
-      typeof decoded.iat !== "number" ||
-      typeof decoded.jti !== "string" ||
-      typeof decoded.sub !== "string" ||
-      typeof decoded.email !== "string" ||
-      !Array.isArray(decoded.roles) ||
-      !decoded.roles.every(
-        (role) => typeof role === "string"
-      ) ||
-      !Array.isArray(decoded.permissions) ||
-      !decoded.permissions.every(
-        (permission) => typeof permission === "string"
-      )
-    ) {
-      res.status(401).json({
-        message: "Invalid access token payload",
-        code: "INVALID_TOKEN",
-      });
-      return;
-    }
-
-    req.auth = {
-      sub: decoded.sub,
-      name:decoded.name,
-      email: decoded.email,
-      roles: decoded.roles,
-      permissions: decoded.permissions,
-      jti: decoded.jti,
-    };
 
   } catch (error) {
 
@@ -109,6 +82,75 @@ export function authenticate(
     });
     return;
   }
+
+  /* ---------------- PAYLOAD VALIDATION ---------------- */
+
+  if (
+    typeof decoded === "string" ||
+    decoded.tokenType !== "access" ||
+    typeof decoded.exp !== "number" ||
+    typeof decoded.iat !== "number" ||
+    typeof decoded.jti !== "string" ||
+    typeof decoded.sid !== "string" ||
+    !decoded.sid ||
+    typeof decoded.sub !== "string" ||
+    typeof decoded.name !== "string" ||
+    typeof decoded.email !== "string" ||
+    !Array.isArray(decoded.roles) ||
+    !decoded.roles.every(
+      (role) => typeof role === "string"
+    ) ||
+    !Array.isArray(decoded.permissions) ||
+    !decoded.permissions.every(
+      (permission) => typeof permission === "string"
+    )
+  ) {
+    res.status(401).json({
+      message: "Invalid access token payload",
+      code: "INVALID_TOKEN",
+    });
+    return;
+  }
+
+  /* ---------------- REDIS SESSION VALIDATION ---------------- */
+
+  try {
+
+    const isSessionValid = await validateSession(
+      decoded.sid,
+      decoded.sub
+    );
+
+    if (!isSessionValid) {
+      res.status(401).json({
+        message: "Session expired or revoked",
+        code: "SESSION_REVOKED",
+      });
+      return;
+    }
+
+  } catch (error) {
+
+    console.error("Redis session validation failed:", error);
+
+    res.status(503).json({
+      message: "Authentication service temporarily unavailable",
+      code: "AUTH_SERVICE_UNAVAILABLE",
+    });
+    return;
+  }
+
+  /* ---------------- ATTACH AUTHENTICATED USER ---------------- */
+
+  req.auth = {
+    sub: decoded.sub,
+    name: decoded.name,
+    email: decoded.email,
+    roles: decoded.roles,
+    permissions: decoded.permissions,
+    jti: decoded.jti,
+    sid: decoded.sid,
+  };
 
   next();
 }

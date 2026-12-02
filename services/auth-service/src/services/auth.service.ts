@@ -7,6 +7,12 @@ import {
   generateRefreshToken,
   hashRefreshToken,
 } from "../utils/tokens.js";
+import { createSession } from "./session.service.js";
+import {
+  validateSession,
+  extendSession,
+  deleteSession,
+} from "./session.service.js";
 
 const SALT_ROUNDS = 12;
 
@@ -134,6 +140,8 @@ export async function loginUser(email: string, password: string) {
   }
 
   const access = await getUserAccess(user.id);
+    // Generate a unique session ID
+  const familyId = randomUUID();
 
   const accessToken = generateAccessToken({
     sub: user.id,
@@ -141,11 +149,12 @@ export async function loginUser(email: string, password: string) {
     name:user.name,
     roles: access.roles,
     permissions: access.permissions,
+    sid: familyId,
   });
 
   const refreshToken = generateRefreshToken();
   const tokenHash = hashRefreshToken(refreshToken);
-  const familyId = randomUUID();
+  
 
   await pool.query(
     `
@@ -165,6 +174,25 @@ export async function loginUser(email: string, password: string) {
     [user.id, tokenHash, familyId]
   );
 
+
+
+  try {
+    // Create active session in Redis
+    await createSession(familyId, user.id);
+
+  } catch (error) {
+    // Clean up refresh token if Redis session creation fails
+    await pool.query(
+      `DELETE FROM public.refresh_tokens
+       WHERE family_id = $1`,
+      [familyId]
+    ).catch((cleanupError) => {
+      console.error("Session cleanup failed:", cleanupError);
+    });
+
+    throw error;
+  }
+
   return {
     user: {
       id: user.id,
@@ -181,23 +209,49 @@ export async function loginUser(email: string, password: string) {
 
 
 export async function refreshUser(refreshToken: string) {
-
   const client = await pool.connect();
 
+  let transactionActive = false;
+
   try {
-
-
-    await client.query("BEGIN");
-    // Atomically consume the old refresh token.
-    // A token can be consumed only once, even with concurrent requests.
+    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+    transactionActive = true;
 
     const tokenHash = hashRefreshToken(refreshToken);
 
+    // Identify the token family
+    const familyResult = await client.query(
+      `SELECT family_id
+       FROM public.refresh_tokens
+       WHERE token_hash = $1`,
+      [tokenHash]
+    );
+
+    if (familyResult.rowCount !== 1) {
+      throw new Error("INVALID_REFRESH_TOKEN");
+    }
+
+    const familyId = familyResult.rows[0].family_id;
+
+    // Prevent concurrent operations on the same family
+    await client.query(
+      `SELECT pg_advisory_xact_lock(
+         hashtextextended($1::text, 0)
+       )`,
+      [familyId]
+    );
+
+    // Fetch current refresh token state
     const tokenResult = await client.query(
-      `DELETE FROM refresh_tokens
+      `SELECT
+         user_id,
+         family_id,
+         used_at,
+         revoked_at,
+         expires_at <= clock_timestamp() AS is_expired
+       FROM public.refresh_tokens
        WHERE token_hash = $1
-         AND expires_at > NOW()
-       RETURNING user_id, family_id`,
+       FOR UPDATE`,
       [tokenHash]
     );
 
@@ -205,10 +259,52 @@ export async function refreshUser(refreshToken: string) {
       throw new Error("INVALID_REFRESH_TOKEN");
     }
 
-    const { user_id: userId, family_id: familyId } = tokenResult.rows[0];
+    const token = tokenResult.rows[0];
 
+    // Reject revoked refresh tokens
+    if (token.revoked_at) {
+      // Retry Redis invalidation if necessary
+      await deleteSession(familyId);
+
+      throw new Error("REFRESH_TOKEN_REVOKED");
+    }
+
+    // Detect refresh token reuse
+    if (token.used_at) {
+      await client.query(
+        `UPDATE public.refresh_tokens
+         SET revoked_at = NOW()
+         WHERE family_id = $1
+           AND revoked_at IS NULL`,
+        [familyId]
+      );
+
+      // Revoke all access tokens for this session
+      try {
+        await deleteSession(familyId);
+      } catch (error) {
+        // Preserve database revocation even if Redis fails
+        await client.query("COMMIT");
+        transactionActive = false;
+        throw error;
+      }
+
+      await client.query("COMMIT");
+      transactionActive = false;
+
+      throw new Error("REFRESH_TOKEN_REUSE_DETECTED");
+    }
+
+    // Reject expired refresh tokens
+    if (token.is_expired) {
+      throw new Error("REFRESH_TOKEN_EXPIRED");
+    }
+
+    const userId = token.user_id;
+
+    // Fetch user information
     const userResult = await client.query(
-      `SELECT id, email, is_active
+      `SELECT id, name, email, is_active
        FROM users
        WHERE id = $1`,
       [userId]
@@ -216,13 +312,57 @@ export async function refreshUser(refreshToken: string) {
 
     const user = userResult.rows[0];
 
+    // Revoke session if account is disabled
     if (!user || !user.is_active) {
-      // Commit the consumed token so it cannot be reused.
+      await client.query(
+        `UPDATE public.refresh_tokens
+         SET revoked_at = NOW()
+         WHERE family_id = $1
+           AND revoked_at IS NULL`,
+        [familyId]
+      );
+
+      try {
+        await deleteSession(familyId);
+      } catch (error) {
+        await client.query("COMMIT");
+        transactionActive = false;
+        throw error;
+      }
+
       await client.query("COMMIT");
+      transactionActive = false;
+
       throw new Error("ACCOUNT_DISABLED");
     }
 
-    // Read the current roles and permissions from the database.
+    // NEW: Validate active Redis session
+    const isSessionValid = await validateSession(
+      familyId,
+      userId
+    );
+
+    if (!isSessionValid) {
+      throw new Error("SESSION_REVOKED");
+    }
+
+    // Atomically consume current refresh token
+    const consumeResult = await client.query(
+      `UPDATE public.refresh_tokens
+       SET used_at = NOW()
+       WHERE token_hash = $1
+         AND used_at IS NULL
+         AND revoked_at IS NULL
+         AND expires_at > clock_timestamp()
+       RETURNING id`,
+      [tokenHash]
+    );
+
+    if (consumeResult.rowCount !== 1) {
+      throw new Error("INVALID_REFRESH_TOKEN");
+    }
+
+    // Fetch current roles and permissions
     const accessResult = await client.query(
       `
       SELECT
@@ -248,51 +388,110 @@ export async function refreshUser(refreshToken: string) {
 
     const { roles, permissions } = accessResult.rows[0];
 
+    // Generate access token with the same session ID
     const accessToken = generateAccessToken({
       sub: user.id,
-      name:user.name,
+      name: user.name,
       email: user.email,
       roles,
       permissions,
+      sid: familyId,
     });
 
-    // Rotate the refresh token, preserving its family.
+    // Generate new refresh token
     const newRefreshToken = generateRefreshToken();
     const newTokenHash = hashRefreshToken(newRefreshToken);
 
+    // Preserve the same token family
     await client.query(
-      `INSERT INTO refresh_tokens (
-         user_id, token_hash, family_id, expires_at
+      `INSERT INTO public.refresh_tokens (
+         user_id,
+         token_hash,
+         family_id,
+         expires_at
        )
-       VALUES ($1, $2, $3, NOW() + INTERVAL '7 days')`,
+       VALUES (
+         $1,
+         $2,
+         $3,
+         NOW() + INTERVAL '7 days'
+       )`,
       [user.id, newTokenHash, familyId]
     );
 
+    // NEW: Extend existing Redis session TTL
+    await extendSession(familyId);
 
     await client.query("COMMIT");
+    transactionActive = false;
 
     return {
       accessToken,
       refreshToken: newRefreshToken,
     };
+
   } catch (error) {
-    await client.query("ROLLBACK").catch(() => {});
+    if (transactionActive) {
+      await client.query("ROLLBACK").catch(() => {});
+    }
+
     throw error;
+
   } finally {
     client.release();
   }
 }
 
 
-
 export async function logoutUser(
   refreshToken: string
 ): Promise<void> {
-  const tokenHash = hashRefreshToken(refreshToken);
+  const client = await pool.connect();
 
-  await pool.query(
-    `DELETE FROM refresh_tokens
-     WHERE token_hash = $1`,
-    [tokenHash]
-  );
+  try {
+    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+
+    const tokenHash = hashRefreshToken(refreshToken);
+
+    // Identify the token family
+    const tokenResult = await client.query(
+      `SELECT family_id
+       FROM public.refresh_tokens
+       WHERE token_hash = $1`,
+      [tokenHash]
+    );
+
+    if (tokenResult.rowCount !== 1) {
+      await client.query("COMMIT");
+      return;
+    }
+
+    const familyId = tokenResult.rows[0].family_id;
+
+    // Prevent concurrent refresh and logout operations
+    await client.query(
+      `SELECT pg_advisory_xact_lock(
+         hashtextextended($1::text, 0)
+       )`,
+      [familyId]
+    );
+
+    // NEW: Invalidate the active Redis session
+    await deleteSession(familyId);
+
+    // Delete the entire refresh token family
+    await client.query(
+      `DELETE FROM public.refresh_tokens
+       WHERE family_id = $1`,
+      [familyId]
+    );
+
+    await client.query("COMMIT");
+
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
 }

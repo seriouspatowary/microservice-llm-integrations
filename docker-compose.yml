@@ -24,6 +24,9 @@ services:
       - ./services/auth-service/.env
     expose:
       - "5003"
+    depends_on:
+      redis:
+        condition: service_healthy
     restart: unless-stopped
 
   expense-service:
@@ -48,6 +51,7 @@ services:
       - "5002"
     restart: unless-stopped
   
+  
   rabbitmq:
     image: rabbitmq:3-management
     container_name: rabbitmq
@@ -56,8 +60,8 @@ services:
       - "127.0.0.1:5672:5672"
       - "127.0.0.1:15672:15672"
     environment:
-      RABBITMQ_DEFAULT_USER: admin
-      RABBITMQ_DEFAULT_PASS: admin123
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:?Required}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?Required}
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
@@ -66,5 +70,18 @@ services:
       timeout: 5s
       retries: 5
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
 volumes:
   rabbitmq_data:
+  redis-data:
