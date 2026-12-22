@@ -5,9 +5,18 @@ export async function extractText(
     buffer: Buffer,
     mimeType: string
 ): Promise<string> {
+    if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+        throw new Error("Document buffer is empty or invalid");
+    }
+
+    const normalizedMimeType = mimeType
+        .split(";")[0]!
+        .trim()
+        .toLowerCase();
+
     let text = "";
 
-    switch (mimeType) {
+    switch (normalizedMimeType) {
         case "application/pdf": {
             const result = await pdfParse(buffer);
             text = result.text;
@@ -20,19 +29,23 @@ export async function extractText(
             break;
         }
 
-        case "text/plain":
+        case "text/plain": {
             text = buffer.toString("utf-8");
             break;
+        }
 
         default:
             throw new Error("Unsupported document type");
     }
 
-    text = text.replace(/\u0000/g, "").trim();
+    text = text
+        .replace(/\u0000/g, "")
+        .replace(/\r\n?/g, "\n")
+        .trim();
 
     if (!text) {
         throw new Error(
-            "No extractable text found. Scanned PDFs require OCR."
+            "No extractable text found. Scanned PDFs may require OCR."
         );
     }
 

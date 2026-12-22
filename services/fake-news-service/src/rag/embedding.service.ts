@@ -1,34 +1,15 @@
+import { gemini } from "../config/gemini.js";
 
-import { pipeline } from "@huggingface/transformers";
+const MODEL_ID =
+    process.env.GEMINI_EMBEDDING_MODEL || "gemini-embedding-001";
 
-const MODEL_ID = "onnx-community/all-MiniLM-L6-v2-ONNX";
-const EMBEDDING_DIMENSION = 384;
+const EMBEDDING_DIMENSION = 768;
 
-type Extractor = Awaited<ReturnType<typeof pipeline<"feature-extraction">>>;
-
-let extractor: Extractor | null = null;
-let loadingPromise: Promise<Extractor> | null = null;
-
-async function getExtractor(): Promise<Extractor> {
-    if (extractor) return extractor;
-
-    if (!loadingPromise) {
-        loadingPromise = pipeline("feature-extraction", MODEL_ID, {
-            dtype: "q4",
-        });
-    }
-
-    try {
-        extractor = await loadingPromise;
-        return extractor;
-    } catch (error) {
-        loadingPromise = null;
-        throw error;
-    }
-}
+type EmbeddingTask = "RETRIEVAL_DOCUMENT" | "RETRIEVAL_QUERY";
 
 export async function generateEmbedding(
-    text: string
+    text: string,
+    taskType: EmbeddingTask = "RETRIEVAL_DOCUMENT"
 ): Promise<number[]> {
     const cleanedText = text.trim();
 
@@ -36,21 +17,32 @@ export async function generateEmbedding(
         throw new Error("Text cannot be empty");
     }
 
-    const model = await getExtractor();
-
-    const output = await model(cleanedText, {
-        pooling: "mean",
-        normalize: true,
+    const response = await gemini.models.embedContent({
+        model: MODEL_ID,
+        contents: cleanedText,
+        config: {
+            taskType,
+            outputDimensionality: EMBEDDING_DIMENSION,
+        },
     });
 
-    const embedding = Array.from(output.data);
+    const embedding = response.embeddings?.[0]?.values;
 
     if (
+        !embedding ||
         embedding.length !== EMBEDDING_DIMENSION ||
         !embedding.every(Number.isFinite)
     ) {
         throw new Error("Invalid embedding generated");
     }
 
-    return embedding;
+    const magnitude = Math.sqrt(
+        embedding.reduce((sum, value) => sum + value * value, 0)
+    );
+
+    if (!Number.isFinite(magnitude) || magnitude === 0) {
+        throw new Error("Invalid embedding magnitude");
+    }
+
+    return embedding.map((value) => value / magnitude);
 }

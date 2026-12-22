@@ -1,58 +1,57 @@
-import type { Request, Response } from "express";
-import { generateMonthlyReport } from "../services/expense-report.service.js";
+import type {
+  Request,
+  Response,
+  NextFunction,
+} from "express";
+
+import { AppError } from "../utils/AppError.js";
+import { sendResponse } from "../utils/apiResponse.js";
+
+import {
+  generateMonthlyReport,
+} from "../services/expense-report.service.js";
+
+/* ---------------- GET MONTHLY EXPENSE REPORT ---------------- */
 
 export const getMonthlyExpenseReport = async (
   req: Request,
-  res: Response
+  res: Response,
+  next: NextFunction
 ): Promise<void> => {
-
-    if (!req.auth) {
-    res.status(401).json({
-      message: "Authentication required",
-    });
-    return;
-  }
-
   try {
+    if (!req.auth) {
+      throw new AppError("Authentication required", 401);
+    }
+
+    const userId = req.auth.sub;
     const { month } = req.query;
 
-    const userId = req.auth?.sub;
-
-    if (!userId) {
-      res.status(401).json({
-        success: false,
-        message: "Unauthorized"
-      });
-      return;
-    }
+    /* ---------------- VALIDATE MONTH ---------------- */
 
     if (
       typeof month !== "string" ||
       !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)
     ) {
-      res.status(400).json({
-        success: false,
-        message: "Month must be in YYYY-MM format"
-      });
-      return;
+      throw new AppError(
+        "Month must be in YYYY-MM format",
+        400
+      );
     }
+
+    /* ---------------- GENERATE REPORT ---------------- */
 
     const report = await generateMonthlyReport(
       userId,
       month
     );
 
-    res.status(200).json({
-      success: true,
-      ...report
-    });
-
+    sendResponse(
+      res,
+      200,
+      "Monthly expense report fetched successfully",
+      report
+    );
   } catch (error) {
-    console.error("Monthly report error:", error);
-
-    res.status(500).json({
-      success: false,
-      message: "Failed to generate monthly expense report"
-    });
+    next(error);
   }
 };

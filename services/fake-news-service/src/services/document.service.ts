@@ -1,38 +1,48 @@
 
 import { pool } from "../config/db.js";
+import type { KnowledgePermission } from "../constants/permissions.js";
 
 export interface CreateDocumentInput {
-    id: string;
-    title: string;
-    fileName: string;
-    storagePath: string;
-    mimeType: string;
-    fileSize: number;
-    uploadedBy: string;
+  id: string;
+  title: string;
+  fileName: string;
+  storagePath: string;
+  mimeType: string;
+  fileSize: number;
+  uploadedBy: string;
+  requiredPermission: KnowledgePermission;
 }
 
 export async function createDocument(input: CreateDocumentInput) {
-    const result = await pool.query(
-        `
-        INSERT INTO public.documents (
-            id, title, file_name, storage_path,
-            mime_type, file_size, uploaded_by, status
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending')
-        RETURNING *
-        `,
-        [
-            input.id,
-            input.title,
-            input.fileName,
-            input.storagePath,
-            input.mimeType,
-            input.fileSize,
-            input.uploadedBy,
-        ]
-    );
+  const result = await pool.query(
+    `
+    INSERT INTO public.documents (
+      id,
+      title,
+      file_name,
+      storage_path,
+      mime_type,
+      file_size,
+      uploaded_by,
+      required_permission,
+      status
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')
+    RETURNING *
+    `,
+    [
+      input.id,
+      input.title,
+      input.fileName,
+      input.storagePath,
+      input.mimeType,
+      input.fileSize,
+      input.uploadedBy,
+      input.requiredPermission,
+    ]
+  );
 
-    return result.rows[0];
+  return result.rows[0];
 }
 
 export async function listDocuments() {

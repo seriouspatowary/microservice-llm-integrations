@@ -1,49 +1,77 @@
 import { redis } from "../config/redis.js";
+import { AppError } from "../utils/AppError.js";
 
-const SESSION_TTL = 7 * 24 * 60 * 60;
+const SESSION_PREFIX = "session:";
 
-// Create a session during login
+/* ---------------- GET SESSION KEY ---------------- */
+
+function getSessionKey(familyId: string): string {
+  return `${SESSION_PREFIX}${familyId}`;
+}
+
+/* ---------------- GET SESSION EXPIRY ---------------- */
+
+function getSessionExpiry(expiresAt: Date): number {
+  const timestamp = expiresAt.getTime();
+
+  if (!Number.isFinite(timestamp) || timestamp <= Date.now()) {
+    throw new AppError("Invalid session expiration", 500);
+  }
+
+  return timestamp;
+}
+
+/* ---------------- CREATE SESSION ---------------- */
+
 export async function createSession(
   familyId: string,
-  userId: string
+  userId: string,
+  expiresAt: Date
 ): Promise<void> {
   await redis.set(
-    `session:${familyId}`,
+    getSessionKey(familyId),
     userId,
-    "EX",
-    SESSION_TTL
+    "PXAT",
+    getSessionExpiry(expiresAt)
   );
 }
 
-// Validate an active session
+/* ---------------- VALIDATE SESSION ---------------- */
+
 export async function validateSession(
   familyId: string,
   userId: string
 ): Promise<boolean> {
   const sessionUserId = await redis.get(
-    `session:${familyId}`
+    getSessionKey(familyId)
   );
 
   return sessionUserId === userId;
 }
 
-// Extend session lifetime during refresh
+/* ---------------- EXTEND SESSION ---------------- */
+
 export async function extendSession(
-  familyId: string
+  familyId: string,
+  expiresAt: Date
 ): Promise<void> {
-  const result = await redis.expire(
-    `session:${familyId}`,
-    SESSION_TTL
+  const result = await redis.pexpireat(
+    getSessionKey(familyId),
+    getSessionExpiry(expiresAt)
   );
 
   if (result !== 1) {
-    throw new Error("SESSION_REVOKED");
+    throw new AppError(
+      "Session has been revoked. Please log in again.",
+      401
+    );
   }
 }
 
-// Delete a session during logout or reuse detection
+/* ---------------- DELETE SESSION ---------------- */
+
 export async function deleteSession(
   familyId: string
 ): Promise<void> {
-  await redis.del(`session:${familyId}`);
+  await redis.del(getSessionKey(familyId));
 }

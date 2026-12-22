@@ -1,180 +1,166 @@
+import type {
+  Request,
+  Response,
+  NextFunction,
+  CookieOptions,
+} from "express";
 
-import type { Request, Response } from "express";
 import {
   loginSchema,
   registerSchema,
 } from "../validators/auth.schema.js";
+
 import {
+  getAllUsersService,
   loginUser,
   logoutUser,
   refreshUser,
   registerUser,
-  
 } from "../services/auth.service.js";
+
+import { AppError } from "../utils/AppError.js";
+import { sendResponse } from "../utils/apiResponse.js";
+import { REFRESH_TOKEN_EXPIRY_MS } from "../utils/tokens.js";
+
+
+/* ---------------- COOKIE CONFIGURATION ---------------- */
+
+const refreshCookieOptions: CookieOptions = {
+  httpOnly: true,
+  secure: process.env.NODE_ENV === "production",
+  sameSite: "lax",
+  path: "/api/auth",
+};
+
+/* ---------------- REGISTER ---------------- */
 
 export async function register(
   req: Request,
-  res: Response
+  res: Response,
+  next: NextFunction
 ): Promise<void> {
-  const parsed = registerSchema.safeParse(req.body);
-
-  if (!parsed.success) {
-    res.status(400).json({
-      message: "Invalid registration data",
-      errors: parsed.error.issues,
-    });
-    return;
-  }
-
-  const { name, email, password, role } = parsed.data;
-  const emailLower = email.toLowerCase();
-
   try {
-    await registerUser(name, emailLower, password, role);
+    const parsed = registerSchema.safeParse(req.body);
 
-    res.status(201).json({
-      message: "Registered successfully",
-    });
+    if (!parsed.success) {
+      throw new AppError("Invalid registration data", 400);
+    }
+
+    const { name, email, password, role } = parsed.data;
+
+    await registerUser(
+      name,
+      email.toLowerCase(),
+      password,
+      role
+    );
+
+    sendResponse(
+      res,
+      201,
+      "Registered successfully"
+    );
+
   } catch (error) {
-    if (error instanceof Error) {
-      if (error.message === "EMAIL_ALREADY_EXISTS") {
-        res.status(409).json({
-          message: "Email is already registered",
-        });
-        return;
-      }
-
-      if (error.message === "ROLE_NOT_FOUND") {
-        res.status(400).json({
-          message: "Requested role is unavailable",
-        });
-        return;
-      }
-    }
-
-    if (
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      error.code === "23505"
-    ) {
-      res.status(409).json({
-        message: "Email is already registered",
-      });
-      return;
-    }
-
-    console.error("Registration failed:", error);
-
-    res.status(500).json({
-      message: "Unable to register user",
-    });
+    next(error);
   }
 }
 
+/* ---------------- LOGIN ---------------- */
+
 export async function login(
   req: Request,
-  res: Response
+  res: Response,
+  next: NextFunction
 ): Promise<void> {
-  const parsed = loginSchema.safeParse(req.body);
-
-  if (!parsed.success) {
-    res.status(400).json({
-      message: "Invalid login data",
-      errors: parsed.error.issues,
-    });
-    return;
-  }
-
-  const email = parsed.data.email.toLowerCase();
-
   try {
-    const result = await loginUser(email, parsed.data.password);
+    const parsed = loginSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      throw new AppError("Invalid login data", 400);
+    }
+
+    const { email, password } = parsed.data;
+
+    const result = await loginUser(
+      email.toLowerCase(),
+      password
+    );
 
     const { refreshToken, ...loginResponse } = result;
 
     res.cookie("refreshToken", refreshToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: "lax",
-      path: "/api/auth",
-      maxAge: 7 * 24 * 60 * 60 * 1000,
+      ...refreshCookieOptions,
+      maxAge: REFRESH_TOKEN_EXPIRY_MS,
     });
 
-    res.status(200).json({
-      message: "Login successful",
-      ...loginResponse,
-    });
+    res.setHeader("Cache-Control", "no-store");
+
+    sendResponse(
+      res,
+      200,
+      "Login successful",
+      loginResponse
+    );
+
   } catch (error) {
-    if (error instanceof Error) {
-      if (error.message === "INVALID_CREDENTIALS") {
-        res.status(401).json({
-          message: "Invalid email or password",
-        });
-        return;
-      }
-
-      if (error.message === "ACCOUNT_DISABLED") {
-        res.status(403).json({
-          message: "Account is disabled",
-        });
-        return;
-      }
-    }
-
-    console.error("Login failed:", error);
-
-    res.status(500).json({
-      message: "Unable to log in",
-    });
+    next(error);
   }
 }
 
+/* ---------------- REFRESH TOKEN ---------------- */
 
-export async function refreshController(req:Request,res: Response):Promise<void>{
-
-  const refreshToken = req.cookies?.refreshToken;
-
-
-  if (!refreshToken || typeof refreshToken !== "string") {
-    res.status(401).json({
-      message: "Refresh token required",
-    });
-    return;
-  }
+export async function refreshController(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   try {
+    const refreshToken = req.cookies?.refreshToken;
+
+    if (
+      typeof refreshToken !== "string" ||
+      !refreshToken
+    ) {
+      throw new AppError("Refresh token required", 401);
+    }
 
     const result = await refreshUser(refreshToken);
 
-    res.cookie("refreshToken", result.refreshToken,{
-      httpOnly:true,
-      secure:process.env.NODE_ENV === "production",
-      sameSite:'lax',
-      path:'/api/auth',
-      maxAge: 7 * 24 * 60 * 60 * 1000,
+    // Replace the old refresh token with the rotated token
+    res.cookie("refreshToken", result.refreshToken, {
+      ...refreshCookieOptions,
+      maxAge: REFRESH_TOKEN_EXPIRY_MS,
+    });
 
-    })
+    res.setHeader("Cache-Control", "no-store");
 
-    res.status(200).json({
-      message: "Token refreshed successfully",
-      accessToken: result.accessToken,
-    })
-    
+    sendResponse(
+      res,
+      200,
+      "Token refreshed successfully",
+      {
+        accessToken: result.accessToken,
+      }
+    );
+
   } catch (error) {
-    
+    next(error);
   }
-  
 }
+
+/* ---------------- LOGOUT ---------------- */
 
 export async function logoutController(
   req: Request,
-  res: Response
+  res: Response,
+  next: NextFunction
 ): Promise<void> {
-  const refreshToken = req.cookies?.refreshToken;
-
-  res.setHeader("Cache-Control", "no-store");
-
   try {
+    const refreshToken = req.cookies?.refreshToken;
+
+    res.setHeader("Cache-Control", "no-store");
+
     if (
       typeof refreshToken === "string" &&
       refreshToken.length > 0
@@ -182,22 +168,63 @@ export async function logoutController(
       await logoutUser(refreshToken);
     }
 
-    res.clearCookie("refreshToken", {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: "lax",
-      path: "/api/auth",
-    });
+    // Clear refresh token cookie
+    res.clearCookie(
+      "refreshToken",
+      refreshCookieOptions
+    );
 
-    res.status(200).json({
-      message: "Logged out successfully",
-    });
+    sendResponse(
+      res,
+      200,
+      "Logged out successfully"
+    );
 
   } catch (error) {
-    console.error("Logout failed:", error);
+    next(error);
+  }
+}
 
-    res.status(500).json({
-      message: "Unable to complete logout",
-    });
+/* ---------------- GET ALL NON-ADMIN USERS ---------------- */
+
+export async function getAllUsersController(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    if (!req.auth) {
+      throw new AppError("Authentication required", 401);
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+
+    const page = Number(req.query.page ?? 1);
+    const limit = Number(req.query.limit ?? 5);
+
+    if (!Number.isSafeInteger(page) || page < 1) {
+      throw new AppError("Invalid page number", 400);
+    }
+
+    if (
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > 100
+    ) {
+      throw new AppError("Invalid pagination limit", 400);
+    }
+
+    const { users, pagination } =
+      await getAllUsersService(page, limit);
+
+    sendResponse(
+      res,
+      200,
+      "Users fetched successfully",
+      users,
+      pagination
+    );
+  } catch (error) {
+    next(error);
   }
 }

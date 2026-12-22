@@ -1,14 +1,18 @@
-
 import bcrypt from "bcrypt";
 import { randomUUID } from "node:crypto";
+
 import { pool } from "../config/database.js";
+import { AppError } from "../utils/AppError.js";
+
 import {
   generateAccessToken,
   generateRefreshToken,
+  getRefreshTokenExpiry,
   hashRefreshToken,
 } from "../utils/tokens.js";
-import { createSession } from "./session.service.js";
+
 import {
+  createSession,
   validateSession,
   extendSession,
   deleteSession,
@@ -16,13 +20,47 @@ import {
 
 const SALT_ROUNDS = 12;
 
+/* ---------------- TYPES ---------------- */
+
 type UserAccess = {
   roles: string[];
   permissions: string[];
 };
 
-async function getUserAccess(userId: string): Promise<UserAccess> {
-  const result = await pool.query(
+type UserRole = "EXPENSE_USER" | "FAKE_NEWS_USER";
+
+interface UserRecord {
+  id: string;
+  name: string;
+  email: string;
+  password_hash: string;
+  is_active: boolean;
+}
+
+interface RefreshTokenRecord {
+  user_id: string;
+  family_id: string;
+  used_at: Date | null;
+  revoked_at: Date | null;
+  is_expired: boolean;
+}
+
+interface  UserListRecord{
+  id:string;
+  name:string;
+  email:string;
+  is_active:string;
+  roles:string[];
+  permissions: string[];
+}
+
+/* ---------------- GET USER ACCESS ---------------- */
+
+async function getUserAccess(
+  userId: string,
+  db: Pick<typeof pool, "query"> = pool
+): Promise<UserAccess> {
+  const result = await db.query<UserAccess>(
     `
     SELECT
       COALESCE(
@@ -30,59 +68,107 @@ async function getUserAccess(userId: string): Promise<UserAccess> {
           FILTER (WHERE r.name IS NOT NULL),
         ARRAY[]::text[]
       ) AS roles,
+
       COALESCE(
         array_agg(DISTINCT p.name)
           FILTER (WHERE p.name IS NOT NULL),
         ARRAY[]::text[]
       ) AS permissions
+
     FROM users u
-    LEFT JOIN user_roles ur ON ur.user_id = u.id
-    LEFT JOIN roles r ON r.id = ur.role_id
-    LEFT JOIN role_permissions rp ON rp.role_id = r.id
-    LEFT JOIN permissions p ON p.id = rp.permission_id
+
+    LEFT JOIN user_roles ur
+      ON ur.user_id = u.id
+
+    LEFT JOIN roles r
+      ON r.id = ur.role_id
+
+    LEFT JOIN role_permissions rp
+      ON rp.role_id = r.id
+
+    LEFT JOIN permissions p
+      ON p.id = rp.permission_id
+
     WHERE u.id = $1
     `,
     [userId]
   );
 
-  return result.rows[0];
+  return result.rows[0] ?? {
+    roles: [],
+    permissions: [],
+  };
 }
 
-// Registration: create user and assign role, without issuing tokens.
+/* ---------------- REGISTER USER ---------------- */
+
 export async function registerUser(
   name: string,
   email: string,
   password: string,
-  requestedRole: "EXPENSE_USER" | "FAKE_NEWS_USER"
+  requestedRole: UserRole
 ): Promise<void> {
   const client = await pool.connect();
 
   try {
     await client.query("BEGIN");
 
+    // Validate requested role
+    if (
+      requestedRole !== "EXPENSE_USER" &&
+      requestedRole !== "FAKE_NEWS_USER"
+    ) {
+      throw new AppError("Invalid registration role", 400);
+    }
+
+    // Check existing user
     const existingUser = await client.query(
-      "SELECT id FROM users WHERE email = $1",
+      `
+      SELECT id
+      FROM users
+      WHERE email = $1
+      `,
       [email]
     );
 
     if (existingUser.rowCount) {
-      throw new Error("EMAIL_ALREADY_EXISTS");
+      throw new AppError(
+        "Email is already registered",
+        409
+      );
     }
 
+    // Find requested role
     const roleResult = await client.query(
-      "SELECT id FROM roles WHERE name = $1",
+      `
+      SELECT id
+      FROM roles
+      WHERE name = $1
+      `,
       [requestedRole]
     );
 
     if (!roleResult.rowCount) {
-      throw new Error("ROLE_NOT_FOUND");
+      throw new AppError(
+        "Requested role is unavailable",
+        400
+      );
     }
 
-    const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
+    // Hash password
+    const passwordHash = await bcrypt.hash(
+      password,
+      SALT_ROUNDS
+    );
 
+    // Create user
     const userResult = await client.query(
       `
-      INSERT INTO users (name, email, password_hash)
+      INSERT INTO users (
+        name,
+        email,
+        password_hash
+      )
       VALUES ($1, $2, $3)
       RETURNING id
       `,
@@ -91,30 +177,70 @@ export async function registerUser(
 
     const user = userResult.rows[0];
 
+    // Assign role to user
     await client.query(
       `
-      INSERT INTO user_roles (user_id, role_id)
+      INSERT INTO user_roles (
+        user_id,
+        role_id
+      )
       VALUES ($1, $2)
       `,
       [user.id, roleResult.rows[0].id]
     );
 
     await client.query("COMMIT");
+
   } catch (error) {
-    await client.query("ROLLBACK");
+    await client.query("ROLLBACK").catch(
+      (rollbackError) => {
+        console.error(
+          "Registration rollback failed:",
+          rollbackError
+        );
+      }
+    );
+
+    // Handle concurrent duplicate email registration
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      error.code === "23505" &&
+      "constraint" in error &&
+      error.constraint === "users_email_key"
+    ) {
+      throw new AppError(
+        "Email is already registered",
+        409
+      );
+    }
+
     throw error;
+
   } finally {
     client.release();
   }
 }
 
-// Login: verify credentials, issue access token,
-// and persist a hash of the refresh token.
-export async function loginUser(email: string, password: string) {
-  const result = await pool.query(
+/* ---------------- LOGIN USER ---------------- */
+
+export async function loginUser(
+  email: string,
+  password: string
+) {
+  // Fetch user
+  const result = await pool.query<UserRecord>(
     `
-    SELECT id, name, email, password_hash, is_active
+    SELECT
+      id,
+      name,
+      email,
+      password_hash,
+      is_active
+
     FROM users
+
     WHERE email = $1
     `,
     [email]
@@ -123,306 +249,443 @@ export async function loginUser(email: string, password: string) {
   const user = result.rows[0];
 
   if (!user) {
-    throw new Error("INVALID_CREDENTIALS");
+    throw new AppError(
+      "Invalid email or password",
+      401
+    );
   }
 
-  if (!user.is_active) {
-    throw new Error("ACCOUNT_DISABLED");
-  }
-
+  // Verify password
   const passwordMatches = await bcrypt.compare(
     password,
     user.password_hash
   );
 
   if (!passwordMatches) {
-    throw new Error("INVALID_CREDENTIALS");
+    throw new AppError(
+      "Invalid email or password",
+      401
+    );
   }
 
+  // Check account status
+  if (!user.is_active) {
+    throw new AppError(
+      "Account is disabled",
+      403
+    );
+  }
+
+  // Fetch roles and permissions
   const access = await getUserAccess(user.id);
-    // Generate a unique session ID
+
+  // Unique session ID for this login
   const familyId = randomUUID();
 
-  const accessToken = generateAccessToken({
-    sub: user.id,
-    email: user.email,
-    name:user.name,
-    roles: access.roles,
-    permissions: access.permissions,
-    sid: familyId,
-  });
-
+  // Generate refresh token
   const refreshToken = generateRefreshToken();
-  const tokenHash = hashRefreshToken(refreshToken);
-  
 
+  // Hash refresh token before storing
+  const tokenHash = hashRefreshToken(refreshToken);
+
+  const expiresAt = getRefreshTokenExpiry();
+
+  // Persist refresh token in PostgreSQL
   await pool.query(
     `
-    INSERT INTO refresh_tokens (
+    INSERT INTO public.refresh_tokens (
       user_id,
       token_hash,
       family_id,
       expires_at
     )
-    VALUES (
-      $1,
-      $2,
-      $3,
-      NOW() + INTERVAL '7 days'
-    )
+    VALUES ($1, $2, $3, $4)
     `,
-    [user.id, tokenHash, familyId]
+    [
+      user.id,
+      tokenHash,
+      familyId,
+      expiresAt,
+    ]
   );
-
-
 
   try {
     // Create active session in Redis
-    await createSession(familyId, user.id);
+    await createSession(
+      familyId,
+      user.id,
+      expiresAt
+    );
 
-  } catch (error) {
-    // Clean up refresh token if Redis session creation fails
-    await pool.query(
-      `DELETE FROM public.refresh_tokens
-       WHERE family_id = $1`,
-      [familyId]
-    ).catch((cleanupError) => {
-      console.error("Session cleanup failed:", cleanupError);
-    });
-
-    throw error;
-  }
-
-  return {
-    user: {
-      id: user.id,
+    // Generate access token
+    const accessToken = generateAccessToken({
+      sub: user.id,
       name: user.name,
       email: user.email,
       roles: access.roles,
+      permissions: access.permissions,
+      sid: familyId,
+    });
 
-    },
-    accessToken,
-    refreshToken,
-  };
+    return {
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        roles: access.roles
+      },
+      accessToken,
+      refreshToken,
+    };
+
+  } catch (error) {
+    // Compensating cleanup in PostgreSQL
+    await pool.query(
+      `
+      DELETE FROM public.refresh_tokens
+      WHERE family_id = $1
+      `,
+      [familyId]
+    ).catch((cleanupError) => {
+      console.error(
+        "Refresh token cleanup failed:",
+        cleanupError
+      );
+    });
+
+    // Compensating cleanup in Redis
+    await deleteSession(familyId).catch(
+      (cleanupError) => {
+        console.error(
+          "Redis session cleanup failed:",
+          cleanupError
+        );
+      }
+    );
+
+    throw error;
+  }
 }
 
+/* ---------------- REFRESH USER ---------------- */
 
-
-export async function refreshUser(refreshToken: string) {
+export async function refreshUser(
+  refreshToken: string
+) {
   const client = await pool.connect();
 
   let transactionActive = false;
 
   try {
-    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+    await client.query(
+      "BEGIN ISOLATION LEVEL READ COMMITTED"
+    );
+
     transactionActive = true;
 
+    // Hash incoming refresh token
     const tokenHash = hashRefreshToken(refreshToken);
 
-    // Identify the token family
-    const familyResult = await client.query(
-      `SELECT family_id
-       FROM public.refresh_tokens
-       WHERE token_hash = $1`,
+    // Identify refresh token family
+    const familyResult = await client.query<{
+      family_id: string;
+    }>(
+      `
+      SELECT family_id
+      FROM public.refresh_tokens
+      WHERE token_hash = $1
+      `,
       [tokenHash]
     );
 
     if (familyResult.rowCount !== 1) {
-      throw new Error("INVALID_REFRESH_TOKEN");
+      throw new AppError(
+        "Invalid refresh token",
+        401
+      );
     }
 
-    const familyId = familyResult.rows[0].family_id;
+    const familyId = familyResult.rows[0]!.family_id;
 
-    // Prevent concurrent operations on the same family
+    // Serialize refresh and logout operations
+    // belonging to the same session
     await client.query(
-      `SELECT pg_advisory_xact_lock(
-         hashtextextended($1::text, 0)
-       )`,
+      `
+      SELECT pg_advisory_xact_lock(
+        hashtextextended($1::text, 0)
+      )
+      `,
       [familyId]
     );
 
     // Fetch current refresh token state
-    const tokenResult = await client.query(
-      `SELECT
-         user_id,
-         family_id,
-         used_at,
-         revoked_at,
-         expires_at <= clock_timestamp() AS is_expired
-       FROM public.refresh_tokens
-       WHERE token_hash = $1
-       FOR UPDATE`,
-      [tokenHash]
-    );
+    const tokenResult =
+      await client.query<RefreshTokenRecord>(
+        `
+        SELECT
+          user_id,
+          family_id,
+          used_at,
+          revoked_at,
+          expires_at <= clock_timestamp()
+            AS is_expired
+
+        FROM public.refresh_tokens
+
+        WHERE token_hash = $1
+
+        FOR UPDATE
+        `,
+        [tokenHash]
+      );
 
     if (tokenResult.rowCount !== 1) {
-      throw new Error("INVALID_REFRESH_TOKEN");
+      throw new AppError(
+        "Invalid refresh token",
+        401
+      );
     }
 
-    const token = tokenResult.rows[0];
+    const token = tokenResult.rows[0]!;
 
-    // Reject revoked refresh tokens
+    /* -------- REVOKED REFRESH TOKEN -------- */
+
     if (token.revoked_at) {
       // Retry Redis invalidation if necessary
       await deleteSession(familyId);
 
-      throw new Error("REFRESH_TOKEN_REVOKED");
+      throw new AppError(
+        "Refresh token has been revoked",
+        401
+      );
     }
 
-    // Detect refresh token reuse
+    /* -------- REFRESH TOKEN REUSE DETECTION -------- */
+
     if (token.used_at) {
+      // Revoke the entire refresh token family
       await client.query(
-        `UPDATE public.refresh_tokens
-         SET revoked_at = NOW()
-         WHERE family_id = $1
-           AND revoked_at IS NULL`,
+        `
+        UPDATE public.refresh_tokens
+
+        SET revoked_at = NOW()
+
+        WHERE family_id = $1
+          AND revoked_at IS NULL
+        `,
         [familyId]
       );
 
-      // Revoke all access tokens for this session
       try {
+        // Invalidate all access tokens for this session
         await deleteSession(familyId);
+
       } catch (error) {
-        // Preserve database revocation even if Redis fails
+        // Preserve PostgreSQL revocation
+        // even when Redis is unavailable
         await client.query("COMMIT");
+
         transactionActive = false;
-        throw error;
+
+        console.error(
+          "Redis session revocation failed:",
+          error
+        );
+
+        throw new AppError(
+          "Unable to complete session revocation",
+          503
+        );
       }
 
+      // Commit revocation before throwing an error
       await client.query("COMMIT");
+
       transactionActive = false;
 
-      throw new Error("REFRESH_TOKEN_REUSE_DETECTED");
+      throw new AppError(
+        "Refresh token reuse detected. Please log in again.",
+        401
+      );
     }
 
-    // Reject expired refresh tokens
+    /* -------- EXPIRED REFRESH TOKEN -------- */
+
     if (token.is_expired) {
-      throw new Error("REFRESH_TOKEN_EXPIRED");
+      throw new AppError(
+        "Refresh token has expired",
+        401
+      );
     }
 
     const userId = token.user_id;
 
-    // Fetch user information
-    const userResult = await client.query(
-      `SELECT id, name, email, is_active
-       FROM users
-       WHERE id = $1`,
+    /* -------- FETCH USER -------- */
+
+    const userResult = await client.query<
+      Omit<UserRecord, "password_hash">
+    >(
+      `
+      SELECT
+        id,
+        name,
+        email,
+        is_active
+
+      FROM users
+
+      WHERE id = $1
+      `,
       [userId]
     );
 
     const user = userResult.rows[0];
 
-    // Revoke session if account is disabled
+    /* -------- DISABLED ACCOUNT -------- */
+
     if (!user || !user.is_active) {
+      // Revoke refresh token family
       await client.query(
-        `UPDATE public.refresh_tokens
-         SET revoked_at = NOW()
-         WHERE family_id = $1
-           AND revoked_at IS NULL`,
+        `
+        UPDATE public.refresh_tokens
+
+        SET revoked_at = NOW()
+
+        WHERE family_id = $1
+          AND revoked_at IS NULL
+        `,
         [familyId]
       );
 
       try {
+        // Invalidate Redis session
         await deleteSession(familyId);
+
       } catch (error) {
         await client.query("COMMIT");
+
         transactionActive = false;
-        throw error;
+
+        console.error(
+          "Redis session revocation failed:",
+          error
+        );
+
+        throw new AppError(
+          "Unable to complete session revocation",
+          503
+        );
       }
 
       await client.query("COMMIT");
+
       transactionActive = false;
 
-      throw new Error("ACCOUNT_DISABLED");
+      throw new AppError(
+        "Account is disabled",
+        403
+      );
     }
 
-    // NEW: Validate active Redis session
+    /* -------- VALIDATE REDIS SESSION -------- */
+
     const isSessionValid = await validateSession(
       familyId,
       userId
     );
 
     if (!isSessionValid) {
-      throw new Error("SESSION_REVOKED");
+      throw new AppError(
+        "Session has been revoked. Please log in again.",
+        401
+      );
     }
 
-    // Atomically consume current refresh token
+    /* -------- CONSUME CURRENT REFRESH TOKEN -------- */
+
     const consumeResult = await client.query(
-      `UPDATE public.refresh_tokens
-       SET used_at = NOW()
-       WHERE token_hash = $1
-         AND used_at IS NULL
-         AND revoked_at IS NULL
-         AND expires_at > clock_timestamp()
-       RETURNING id`,
+      `
+      UPDATE public.refresh_tokens
+
+      SET used_at = NOW()
+
+      WHERE token_hash = $1
+        AND used_at IS NULL
+        AND revoked_at IS NULL
+        AND expires_at > clock_timestamp()
+
+      RETURNING id
+      `,
       [tokenHash]
     );
 
     if (consumeResult.rowCount !== 1) {
-      throw new Error("INVALID_REFRESH_TOKEN");
+      throw new AppError(
+        "Invalid refresh token",
+        401
+      );
     }
 
-    // Fetch current roles and permissions
-    const accessResult = await client.query(
-      `
-      SELECT
-        COALESCE(
-          array_agg(DISTINCT r.name)
-            FILTER (WHERE r.name IS NOT NULL),
-          ARRAY[]::text[]
-        ) AS roles,
-        COALESCE(
-          array_agg(DISTINCT p.name)
-            FILTER (WHERE p.name IS NOT NULL),
-          ARRAY[]::text[]
-        ) AS permissions
-      FROM users u
-      LEFT JOIN user_roles ur ON ur.user_id = u.id
-      LEFT JOIN roles r ON r.id = ur.role_id
-      LEFT JOIN role_permissions rp ON rp.role_id = r.id
-      LEFT JOIN permissions p ON p.id = rp.permission_id
-      WHERE u.id = $1
-      `,
-      [userId]
+    /* -------- FETCH LATEST USER ACCESS -------- */
+
+    const access = await getUserAccess(
+      userId,
+      client
     );
 
-    const { roles, permissions } = accessResult.rows[0];
+    /* -------- GENERATE NEW ACCESS TOKEN -------- */
 
-    // Generate access token with the same session ID
     const accessToken = generateAccessToken({
       sub: user.id,
       name: user.name,
       email: user.email,
-      roles,
-      permissions,
+      roles: access.roles,
+      permissions: access.permissions,
       sid: familyId,
     });
 
-    // Generate new refresh token
+    /* -------- ROTATE REFRESH TOKEN -------- */
+
     const newRefreshToken = generateRefreshToken();
-    const newTokenHash = hashRefreshToken(newRefreshToken);
+
+    const newTokenHash = hashRefreshToken(
+      newRefreshToken
+    );
+
+    const expiresAt = getRefreshTokenExpiry();
 
     // Preserve the same token family
     await client.query(
-      `INSERT INTO public.refresh_tokens (
-         user_id,
-         token_hash,
-         family_id,
-         expires_at
-       )
-       VALUES (
-         $1,
-         $2,
-         $3,
-         NOW() + INTERVAL '7 days'
-       )`,
-      [user.id, newTokenHash, familyId]
+      `
+      INSERT INTO public.refresh_tokens (
+        user_id,
+        token_hash,
+        family_id,
+        expires_at
+      )
+      VALUES ($1, $2, $3, $4)
+      `,
+      [
+        user.id,
+        newTokenHash,
+        familyId,
+        expiresAt,
+      ]
     );
 
-    // NEW: Extend existing Redis session TTL
-    await extendSession(familyId);
+    /* -------- EXTEND REDIS SESSION -------- */
+
+    // Only extend an existing session.
+    // Never recreate a revoked session.
+    await extendSession(
+      familyId,
+      expiresAt
+    );
+
+    /* -------- COMMIT TRANSACTION -------- */
 
     await client.query("COMMIT");
+
     transactionActive = false;
 
     return {
@@ -432,7 +695,126 @@ export async function refreshUser(refreshToken: string) {
 
   } catch (error) {
     if (transactionActive) {
-      await client.query("ROLLBACK").catch(() => {});
+      await client.query("ROLLBACK").catch(
+        (rollbackError) => {
+          console.error(
+            "Refresh transaction rollback failed:",
+            rollbackError
+          );
+        }
+      );
+    }
+
+    throw error;
+
+  } finally {
+    client.release();
+  }
+}
+
+/* ---------------- LOGOUT USER ---------------- */
+
+export async function logoutUser(
+  refreshToken: string
+): Promise<void> {
+  const client = await pool.connect();
+
+  let transactionActive = false;
+
+  try {
+    await client.query(
+      "BEGIN ISOLATION LEVEL READ COMMITTED"
+    );
+
+    transactionActive = true;
+
+    // Hash incoming refresh token
+    const tokenHash = hashRefreshToken(refreshToken);
+
+    // Identify token family
+    const tokenResult = await client.query<{
+      family_id: string;
+    }>(
+      `
+      SELECT family_id
+      FROM public.refresh_tokens
+      WHERE token_hash = $1
+      `,
+      [tokenHash]
+    );
+
+    // Logout is idempotent
+    if (tokenResult.rowCount !== 1) {
+      await client.query("COMMIT");
+
+      transactionActive = false;
+
+      return;
+    }
+
+    const familyId = tokenResult.rows[0]!.family_id;
+
+    // Prevent concurrent refresh and logout
+    await client.query(
+      `
+      SELECT pg_advisory_xact_lock(
+        hashtextextended($1::text, 0)
+      )
+      `,
+      [familyId]
+    );
+
+    /* -------- REVOKE REFRESH TOKEN FAMILY -------- */
+
+    await client.query(
+      `
+      UPDATE public.refresh_tokens
+
+      SET revoked_at = NOW()
+
+      WHERE family_id = $1
+        AND revoked_at IS NULL
+      `,
+      [familyId]
+    );
+
+    /* -------- INVALIDATE REDIS SESSION -------- */
+
+    try {
+      await deleteSession(familyId);
+
+    } catch (error) {
+      // Preserve database revocation
+      // even if Redis deletion fails
+      await client.query("COMMIT");
+
+      transactionActive = false;
+
+      console.error(
+        "Redis session revocation failed:",
+        error
+      );
+
+      throw new AppError(
+        "Unable to complete session revocation",
+        503
+      );
+    }
+
+    await client.query("COMMIT");
+
+    transactionActive = false;
+
+  } catch (error) {
+    if (transactionActive) {
+      await client.query("ROLLBACK").catch(
+        (rollbackError) => {
+          console.error(
+            "Logout transaction rollback failed:",
+            rollbackError
+          );
+        }
+      );
     }
 
     throw error;
@@ -443,55 +825,106 @@ export async function refreshUser(refreshToken: string) {
 }
 
 
-export async function logoutUser(
-  refreshToken: string
-): Promise<void> {
-  const client = await pool.connect();
+/* ---------------- GET ALL NON-ADMIN USERS ---------------- */
 
-  try {
-    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
 
-    const tokenHash = hashRefreshToken(refreshToken);
+export async function getAllUsersService(
+  page: number = 1,
+  limit: number = 5
+) {
+  const offset = (page - 1) * limit;
 
-    // Identify the token family
-    const tokenResult = await client.query(
-      `SELECT family_id
-       FROM public.refresh_tokens
-       WHERE token_hash = $1`,
-      [tokenHash]
-    );
+  const [result, countResult] = await Promise.all([
+    pool.query<UserListRecord>(
+      `
+      SELECT
+        u.id,
+        u.name,
+        u.email,
+        u.is_active,
 
-    if (tokenResult.rowCount !== 1) {
-      await client.query("COMMIT");
-      return;
-    }
+        COALESCE(
+          array_agg(DISTINCT r.name ORDER BY r.name)
+            FILTER (WHERE r.name IS NOT NULL),
+          ARRAY[]::text[]
+        ) AS roles,
 
-    const familyId = tokenResult.rows[0].family_id;
+        COALESCE(
+          array_agg(DISTINCT p.name ORDER BY p.name)
+            FILTER (WHERE p.name IS NOT NULL),
+          ARRAY[]::text[]
+        ) AS permissions
 
-    // Prevent concurrent refresh and logout operations
-    await client.query(
-      `SELECT pg_advisory_xact_lock(
-         hashtextextended($1::text, 0)
-       )`,
-      [familyId]
-    );
+      FROM users u
 
-    // NEW: Invalidate the active Redis session
-    await deleteSession(familyId);
+      LEFT JOIN user_roles ur
+        ON ur.user_id = u.id
 
-    // Delete the entire refresh token family
-    await client.query(
-      `DELETE FROM public.refresh_tokens
-       WHERE family_id = $1`,
-      [familyId]
-    );
+      LEFT JOIN roles r
+        ON r.id = ur.role_id
 
-    await client.query("COMMIT");
+      LEFT JOIN role_permissions rp
+        ON rp.role_id = r.id
 
-  } catch (error) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw error;
-  } finally {
-    client.release();
-  }
+      LEFT JOIN permissions p
+        ON p.id = rp.permission_id
+
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM user_roles admin_ur
+
+        INNER JOIN roles admin_r
+          ON admin_r.id = admin_ur.role_id
+
+        WHERE admin_ur.user_id = u.id
+          AND admin_r.name = $1
+      )
+
+      GROUP BY
+        u.id,
+        u.name,
+        u.email,
+        u.is_active
+
+      ORDER BY u.name ASC, u.id ASC
+
+      LIMIT $2 OFFSET $3
+      `,
+      ["ADMIN", limit, offset]
+    ),
+
+    pool.query<{ total: string }>(
+      `
+      SELECT COUNT(*) AS total
+      FROM users u
+
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM user_roles admin_ur
+
+        INNER JOIN roles admin_r
+          ON admin_r.id = admin_ur.role_id
+
+        WHERE admin_ur.user_id = u.id
+          AND admin_r.name = $1
+      )
+      `,
+      ["ADMIN"]
+    ),
+  ]);
+
+  const total = Number(countResult.rows[0]?.total ?? 0);
+  const totalPages = Math.ceil(total / limit);
+
+  return {
+    users: result.rows,
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages,
+      hasNextPage: page < totalPages,
+      hasPreviousPage: page > 1,
+    },
+  };
 }

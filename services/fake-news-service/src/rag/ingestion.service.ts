@@ -1,4 +1,3 @@
-
 import type { PoolClient } from "pg";
 import { chunkText } from "./chunking.service.js";
 import { generateEmbedding } from "./embedding.service.js";
@@ -16,11 +15,11 @@ export async function processDocument(
 
     for (let i = 0; i < chunks.length; i++) {
         const content = chunks[i]!;
-        const embedding = await generateEmbedding(content);
 
-        if (embedding.length !== 384) {
-            throw new Error("Invalid embedding dimensions");
-        }
+        const embedding = await generateEmbedding(
+            content,
+            "RETRIEVAL_DOCUMENT"
+        );
 
         const vector = `[${embedding.join(",")}]`;
 

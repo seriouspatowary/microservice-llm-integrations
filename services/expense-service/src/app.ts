@@ -1,6 +1,7 @@
 import "dotenv/config";
 import express from "express";
 import expenseRoutes from "./routes/expense.routes.js";
+import { errorHandler } from "./middleware/error.middleware.js";
 
 
 
@@ -16,5 +17,6 @@ app.get("/health", (_req, res) => {
 });
 
 app.use("/api/expenses", expenseRoutes);
+app.use(errorHandler)
 
 export default app;

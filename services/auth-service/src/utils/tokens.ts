@@ -5,9 +5,9 @@ import {
   createHash,
 } from "node:crypto";
 
-const JWT_ACCESS_SECRET = process.env.JWT_ACCESS_SECRET as string;
+const JWT_ACCESS_SECRET = process.env.JWT_ACCESS_SECRET;
 
-if (!JWT_ACCESS_SECRET) {
+if (!JWT_ACCESS_SECRET || JWT_ACCESS_SECRET.length < 32) {
   throw new Error(
     "JWT_ACCESS_SECRET must contain at least 32 characters"
   );
@@ -15,7 +15,7 @@ if (!JWT_ACCESS_SECRET) {
 
 export interface AccessTokenPayload {
   sub: string;
-  name:string;
+  name: string;
   email: string;
   roles: string[];
   permissions: string[];
@@ -34,13 +34,14 @@ export function generateAccessToken(
   return jwt.sign(
     {
       sub: payload.sub,
-      name:payload.name,
+      name: payload.name,
       email: payload.email,
       roles: payload.roles,
       permissions: payload.permissions,
+      sid: payload.sid,
       tokenType: "access",
     },
-    JWT_ACCESS_SECRET,
+    JWT_ACCESS_SECRET!,
     {
       algorithm: "HS256",
       expiresIn: ACCESS_TOKEN_EXPIRY,

@@ -2,87 +2,98 @@ import { Router } from "express";
 
 import { authenticate } from "../middleware/authenticate.js";
 import { authorizePermissions } from "../middleware/authorize.js";
-import { createExpense, getExpense, updateExpense, deleteExpense , getDashboardData} from "../controllers/expense.controller.js";
-import { createIncome, getIncome, updateIncome , deleteIncome} from "../controllers/income.controller.js";
-import { getMonthlyExpenseReport } from "../controllers/expense-report.controller.js";
+import { PERMISSIONS } from "../constants/permissions.js";
 
+import {
+  createExpense,
+  getExpense,
+  updateExpense,
+  deleteExpense,
+  getDashboardData,
+} from "../controllers/expense.controller.js";
+
+import {
+  createIncome,
+  getIncome,
+  updateIncome,
+  deleteIncome,
+} from "../controllers/income.controller.js";
+
+import {
+  getMonthlyExpenseReport,
+} from "../controllers/expense-report.controller.js";
 
 const router = Router();
 
+// Apply authentication to all routes
+router.use(authenticate);
+
+/* ---------------- EXPENSE ROUTES ---------------- */
+
 router.post(
   "/",
-  authenticate,
-  authorizePermissions("expenses:create"),
+  authorizePermissions(PERMISSIONS.EXPENSES.CREATE),
   createExpense
 );
 
 router.get(
   "/",
-  authenticate,
-  authorizePermissions("expenses:read"),
+  authorizePermissions(PERMISSIONS.EXPENSES.READ),
   getExpense
 );
 
-
 router.patch(
   "/:id",
-  authenticate,
-  authorizePermissions("expenses:update"),
+  authorizePermissions(PERMISSIONS.EXPENSES.UPDATE),
   updateExpense
 );
 
-
 router.delete(
   "/:id",
-  authenticate,
-  authorizePermissions("expenses:delete"),
+  authorizePermissions(PERMISSIONS.EXPENSES.DELETE),
   deleteExpense
 );
 
+/* ---------------- INCOME ROUTES ---------------- */
+
 router.post(
   "/income",
-  authenticate,
-  authorizePermissions("income:add"),
+  authorizePermissions(PERMISSIONS.INCOME.CREATE),
   createIncome
 );
 
 router.get(
   "/income",
-  authenticate,
-  authorizePermissions("income:read"),
-  getIncome,
+  authorizePermissions(PERMISSIONS.INCOME.READ),
+  getIncome
 );
 
 router.patch(
   "/income/:id",
-  authenticate,
-  authorizePermissions("income:edit"),
-  updateIncome,
+  authorizePermissions(PERMISSIONS.INCOME.UPDATE),
+  updateIncome
 );
 
 router.delete(
   "/income/:id",
-  authenticate,
-  authorizePermissions("income:delete"),
-  deleteIncome,
+  authorizePermissions(PERMISSIONS.INCOME.DELETE),
+  deleteIncome
 );
+
+/* ---------------- REPORT ROUTES ---------------- */
 
 router.get(
   "/report",
-  authenticate,
-  authorizePermissions("expenses:read"),
+  authorizePermissions(PERMISSIONS.EXPENSES.READ),
   getMonthlyExpenseReport
 );
 
+/* ---------------- DASHBOARD ROUTES ---------------- */
+
 router.get(
   "/dashboard",
-  authenticate,
-  authorizePermissions("expenses:read"),
+  authorizePermissions(PERMISSIONS.EXPENSES.READ),
   getDashboardData
 );
-
-
-
-
 
 export default router;

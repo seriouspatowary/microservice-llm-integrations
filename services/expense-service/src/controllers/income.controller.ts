@@ -1,8 +1,22 @@
-import type { Request, Response } from "express";
+import type {
+  Request,
+  Response,
+  NextFunction,
+} from "express";
+
 import { z } from "zod";
-import { createIncomeService, deleteIncomeService, getIncomeService, updateIncomeService } from "../services/income.services.js";
 
+import { AppError } from "../utils/AppError.js";
+import { sendResponse } from "../utils/apiResponse.js";
 
+import {
+  createIncomeService,
+  deleteIncomeService,
+  getIncomeService,
+  updateIncomeService,
+} from "../services/income.services.js";
+
+/* ---------------- VALIDATION SCHEMAS ---------------- */
 
 const createIncomeSchema = z.object({
   title: z.string().trim().min(1).max(150),
@@ -10,206 +24,188 @@ const createIncomeSchema = z.object({
   category: z.string().trim().min(1).max(100).optional(),
   description: z.string().max(2000).optional(),
   incomeDate: z.iso.date().optional(),
-  
-
 });
 
-
-const updateIncomeSchema = z.object({
-  title: z.string().trim().min(1).max(150).optional(),
-  amount: z.number().finite().positive().optional(),
-  description: z.string().max(2000).nullable().optional(),
-})
+const updateIncomeSchema = z
+  .object({
+    title: z.string().trim().min(1).max(150).optional(),
+    amount: z.number().finite().positive().optional(),
+    description: z.string().max(2000).nullable().optional(),
+  })
   .strict()
   .refine(
     (data) => Object.keys(data).length > 0,
     { message: "At least one field is required" }
-  );  
+  );
 
+/* ---------------- FORMAT VALIDATION ERRORS ---------------- */
 
+function formatValidationError(error: z.ZodError): string {
+  return error.issues
+    .map((issue) => {
+      const field = issue.path.join(".");
 
+      return field
+        ? `${field}: ${issue.message}`
+        : issue.message;
+    })
+    .join(", ");
+}
 
+/* ---------------- CREATE INCOME ---------------- */
 
 export async function createIncome(
   req: Request,
-  res: Response
+  res: Response,
+  next: NextFunction
 ): Promise<void> {
-  if (!req.auth) {
-    res.status(401).json({
-      message: "Authentication required",
-    });
-    return;
-  }
-
-  const result = createIncomeSchema.safeParse(req.body);
-
-  if (!result.success) {
-    res.status(400).json({
-      message: "Invalid income data",
-      errors: result.error.issues,
-    });
-    return;
-  }
-
   try {
+    if (!req.auth) {
+      throw new AppError("Authentication required", 401);
+    }
+
+    const result = createIncomeSchema.safeParse(req.body);
+
+    if (!result.success) {
+      throw new AppError(
+        formatValidationError(result.error),
+        400
+      );
+    }
+
     const income = await createIncomeService({
       ...result.data,
       userId: req.auth.sub,
     });
 
-    res.status(201).json({
-      message: "Income created successfully",
-      income,
-    });
+    sendResponse(
+      res,
+      201,
+      "Income created successfully",
+      income
+    );
   } catch (error) {
-    console.error("Create income error:", error);
-
-    res.status(500).json({
-      message: "Failed to create income",
-    });
+    next(error);
   }
 }
 
+/* ---------------- GET INCOME ---------------- */
 
 export async function getIncome(
   req: Request,
-  res: Response
+  res: Response,
+  next: NextFunction
 ): Promise<void> {
-  if (!req.auth) {
-    res.status(401).json({
-      message: "Authentication required",
-    });
-    return;
-  }
-
   try {
-    const userId = req.auth.sub;
-
-    const incomes = await getIncomeService(userId);
-
-    res.status(200).json({
-      message: "Income fetched successfully",
-      incomes,
-    });
-  } catch (error) {
-    console.error("Get income error:", error);
-
-    res.status(500).json({
-      message: "Failed to fetch income",
-    });
-  }
-}
-
-export async function updateIncome(req: Request, res: Response): Promise<void> {
-
-      if(!req.auth){
-          res.status(401).json({
-            message:"Authentication required"
-          })
-          return
-      }
-      const  parseId = z.uuid().safeParse(req.params.id);
-      if(!parseId.success){
-        res.status(400).json({
-          message:"Invalid Income ID"
-        })
-        return
-      }
-
-      const id = parseId.data;
-
-      const result = updateIncomeSchema.safeParse(req.body);
-
-      if(!result.success){
-        res.status(400).json({
-          message:"Invalid Income Data",
-          errors: result.error.issues
-        })
-        return
-      }
-
-
-      try {
-        const userId = req.auth.sub;
-
-        const incomes = await updateIncomeService(
-          {
-            id,
-            userId,
-            ...result.data
-          }
-        );
-
-        if(!incomes){
-          res.status(404).json({
-            message:"Income Not Found"
-          })
-          return
-        }
-
-        res.status(200).json({
-             message:"Income Updated Successfully",
-              incomes
-        })
-
-        
-      } catch (error) {
-        console.log("Error while Updating income:", error)
-        res.status(500).json({
-          message:"Failed to Update Income"
-        })
-        
-      }
-
-
-}
-
-export async function deleteIncome(req: Request, res: Response): Promise<void> {
-  if(!req.auth){
-    res.status(401).json({
-      message:"Authentication required"
-    })
-    return
-  }
-
-  const parseId = z.uuid().safeParse(req.params.id);
-
-  if(!parseId.success){
-    res.status(400).json({
-      message:"Invalid Income ID"
-    })
-    return
-  }
-
-  const id = parseId.data;
-
-  try {
-    const userId = req.auth.sub;
-
-    const incomes = await deleteIncomeService(
-      {
-        id,
-        userId
-      }
-    );
-
-    if(!incomes){
-      res.status(404).json({
-        message:"Income Not Found"
-      })
-      return
+    if (!req.auth) {
+      throw new AppError("Authentication required", 401);
     }
 
-    res.status(200).json({
-         message:"Income Deleted Successfully",
-          incomes
-    })
+    const incomes = await getIncomeService(req.auth.sub);
 
-    
+    sendResponse(
+      res,
+      200,
+      "Income fetched successfully",
+      incomes
+    );
   } catch (error) {
-    console.log("Error while Deleting income:", error)
-    res.status(500).json({
-      message:"Failed to Delete Income"
-    })
+    next(error);
+  }
+}
+
+/* ---------------- UPDATE INCOME ---------------- */
+
+export async function updateIncome(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    if (!req.auth) {
+      throw new AppError("Authentication required", 401);
+    }
+
+    /* ---------------- VALIDATE INCOME ID ---------------- */
+
+    const parseId = z.uuid().safeParse(req.params.id);
+
+    if (!parseId.success) {
+      throw new AppError("Invalid income ID", 400);
+    }
+
+    /* ---------------- VALIDATE REQUEST BODY ---------------- */
+
+    const result = updateIncomeSchema.safeParse(req.body);
+
+    if (!result.success) {
+      throw new AppError(
+        formatValidationError(result.error),
+        400
+      );
+    }
+
+    /* ---------------- UPDATE INCOME ---------------- */
+
+    const income = await updateIncomeService({
+      id: parseId.data,
+      userId: req.auth.sub,
+      ...result.data,
+    });
+
+    if (!income) {
+      throw new AppError("Income not found", 404);
+    }
+
+    sendResponse(
+      res,
+      200,
+      "Income updated successfully",
+      income
+    );
+  } catch (error) {
+    next(error);
+  }
+}
+
+/* ---------------- DELETE INCOME ---------------- */
+
+export async function deleteIncome(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    if (!req.auth) {
+      throw new AppError("Authentication required", 401);
+    }
+
+    /* ---------------- VALIDATE INCOME ID ---------------- */
+
+    const parseId = z.uuid().safeParse(req.params.id);
+
+    if (!parseId.success) {
+      throw new AppError("Invalid income ID", 400);
+    }
+
+    /* ---------------- DELETE INCOME ---------------- */
+
+    const income = await deleteIncomeService({
+      id: parseId.data,
+      userId: req.auth.sub,
+    });
+
+    if (!income) {
+      throw new AppError("Income not found", 404);
+    }
+
+    sendResponse(
+      res,
+      200,
+      "Income deleted successfully",
+      income
+    );
+  } catch (error) {
+    next(error);
   }
 }

@@ -1,6 +1,23 @@
-import type { Request, Response } from "express";
+import type {
+  Request,
+  Response,
+  NextFunction,
+} from "express";
+
 import { z } from "zod";
-import { createExpenseService, getExpensesByUserId,updateExpenseService, deleteExpenseService,getDashboardService } from "../services/expense.services.js";
+
+import { AppError } from "../utils/AppError.js";
+import { sendResponse } from "../utils/apiResponse.js";
+
+import {
+  createExpenseService,
+  getExpensesByUserId,
+  updateExpenseService,
+  deleteExpenseService,
+  getDashboardService,
+} from "../services/expense.services.js";
+
+/* ---------------- VALIDATION SCHEMAS ---------------- */
 
 const createExpenseSchema = z.object({
   title: z.string().trim().min(1).max(150),
@@ -22,218 +39,203 @@ const updateExpenseSchema = z
     { message: "At least one field is required" }
   );
 
+/* ---------------- FORMAT VALIDATION ERRORS ---------------- */
+
+function formatValidationError(error: z.ZodError): string {
+  return error.issues
+    .map((issue) => {
+      const field = issue.path.join(".");
+
+      return field
+        ? `${field}: ${issue.message}`
+        : issue.message;
+    })
+    .join(", ");
+}
+
+/* ---------------- CREATE EXPENSE ---------------- */
+
 export async function createExpense(
   req: Request,
-  res: Response
+  res: Response,
+  next: NextFunction
 ): Promise<void> {
-  if (!req.auth) {
-    res.status(401).json({
-      message: "Authentication required",
-    });
-    return;
-  }
-
-  const result = createExpenseSchema.safeParse(req.body);
-
-  if (!result.success) {
-    res.status(400).json({
-      message: "Invalid expense data",
-      errors: result.error.issues,
-    });
-    return;
-  }
-
   try {
+    if (!req.auth) {
+      throw new AppError("Authentication required", 401);
+    }
+
+    const result = createExpenseSchema.safeParse(req.body);
+
+    if (!result.success) {
+      throw new AppError(
+        formatValidationError(result.error),
+        400
+      );
+    }
+
     const expense = await createExpenseService({
       ...result.data,
       userId: req.auth.sub,
     });
 
-    res.status(201).json({
-      message: "Expense created successfully",
-      expense,
-    });
+    sendResponse(
+      res,
+      201,
+      "Expense created successfully",
+      expense
+    );
   } catch (error) {
-    console.error("Create expense error:", error);
-
-    res.status(500).json({
-      message: "Failed to create expense",
-    });
+    next(error);
   }
 }
 
+/* ---------------- GET EXPENSES ---------------- */
 
 export async function getExpense(
   req: Request,
-  res: Response
+  res: Response,
+  next: NextFunction
 ): Promise<void> {
-  if (!req.auth) {
-    res.status(401).json({
-      message: "Authentication required",
-    });
-    return;
-  }
-
   try {
+    if (!req.auth) {
+      throw new AppError("Authentication required", 401);
+    }
 
-    const expenses = await getExpensesByUserId(req.auth.sub);
+    const expenses = await getExpensesByUserId(
+      req.auth.sub
+    );
 
-    res.status(200).json({
-      message: "Expenses fetched successfully",
-      expenses,
-    });
-    
+    sendResponse(
+      res,
+      200,
+      "Expenses fetched successfully",
+      expenses
+    );
   } catch (error) {
-
-    console.error("Get expenses error:", error);
-
-    res.status(500).json({
-      message: "Failed to fetch expenses",
-    });
-    
+    next(error);
   }
-
-
 }
 
+/* ---------------- GET DASHBOARD DATA ---------------- */
 
-export async function getDashboardData(req:Request,res: Response):Promise<void> {
-
-   if(!req.auth){
-      res.status(401).json({
-        messsage:"Authentication is Required"
-      })
-      return;
-
-   }
-
+export async function getDashboardData(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   try {
+    if (!req.auth) {
+      throw new AppError("Authentication required", 401);
+    }
 
-     const expenses = await getDashboardService(req.auth.sub);
+    const dashboardData = await getDashboardService(
+      req.auth.sub
+    );
 
-     res.status(200).json({
-      message: "Dashboard Data fetched successfully",
-      expenses,
-     })
-    
+    sendResponse(
+      res,
+      200,
+      "Dashboard data fetched successfully",
+      dashboardData
+    );
   } catch (error) {
-    console.error("Get Dashboard Error",error)
-    res.status(500).json({
-      message:"Failed to Fetch Dashboard Data"
-    })
-    
+    next(error);
   }
-  
 }
 
-
-
-
+/* ---------------- UPDATE EXPENSE ---------------- */
 
 export async function updateExpense(
   req: Request,
-  res: Response
+  res: Response,
+  next: NextFunction
 ): Promise<void> {
-  if (!req.auth) {
-    res.status(401).json({
-      message: "Authentication required",
-    });
-    return;
-  }
-
-  // Validate and extract UUID
-  const parsedId = z.uuid().safeParse(req.params.id);
-
-  if (!parsedId.success) {
-    res.status(400).json({
-      message: "Invalid expense ID",
-    });
-    return;
-  }
-
-  const id = parsedId.data;
-
-  const result = updateExpenseSchema.safeParse(req.body);
-
-  if (!result.success) {
-    res.status(400).json({
-      message: "Invalid expense data",
-      errors: result.error.issues,
-    });
-    return;
-  }
-
   try {
+    if (!req.auth) {
+      throw new AppError("Authentication required", 401);
+    }
+
+    /* ---------------- VALIDATE EXPENSE ID ---------------- */
+
+    const parsedId = z.uuid().safeParse(req.params.id);
+
+    if (!parsedId.success) {
+      throw new AppError("Invalid expense ID", 400);
+    }
+
+    /* ---------------- VALIDATE REQUEST BODY ---------------- */
+
+    const result = updateExpenseSchema.safeParse(req.body);
+
+    if (!result.success) {
+      throw new AppError(
+        formatValidationError(result.error),
+        400
+      );
+    }
+
+    /* ---------------- UPDATE EXPENSE ---------------- */
+
     const expense = await updateExpenseService({
-      id,
+      id: parsedId.data,
       userId: req.auth.sub,
       ...result.data,
     });
 
     if (!expense) {
-      res.status(404).json({
-        message: "Expense not found",
-      });
-      return;
+      throw new AppError("Expense not found", 404);
     }
 
-    res.status(200).json({
-      message: "Expense updated successfully",
-      expense,
-    });
+    sendResponse(
+      res,
+      200,
+      "Expense updated successfully",
+      expense
+    );
   } catch (error) {
-    console.error("Update expense error:", error);
-
-    res.status(500).json({
-      message: "Failed to update expense",
-    });
+    next(error);
   }
 }
 
+/* ---------------- DELETE EXPENSE ---------------- */
 
 export async function deleteExpense(
   req: Request,
-  res: Response
+  res: Response,
+  next: NextFunction
 ): Promise<void> {
-  if (!req.auth) {
-    res.status(401).json({
-      message: "Authentication required",
-    });
-    return;
-  }
-
-  // Validate and extract UUID
-  const parsedId = z.uuid().safeParse(req.params.id);
-
-  if (!parsedId.success) {
-    res.status(400).json({
-      message: "Invalid expense ID",
-    });
-    return;
-  }
-
-  const id = parsedId.data;
   try {
+    if (!req.auth) {
+      throw new AppError("Authentication required", 401);
+    }
+
+    /* ---------------- VALIDATE EXPENSE ID ---------------- */
+
+    const parsedId = z.uuid().safeParse(req.params.id);
+
+    if (!parsedId.success) {
+      throw new AppError("Invalid expense ID", 400);
+    }
+
+    /* ---------------- DELETE EXPENSE ---------------- */
+
     const expense = await deleteExpenseService({
-      id,
+      id: parsedId.data,
       userId: req.auth.sub,
     });
 
     if (!expense) {
-      res.status(404).json({
-        message: "Expense not found",
-      });
-      return;
+      throw new AppError("Expense not found", 404);
     }
 
-    res.status(200).json({
-      message: "Expense Deleted successfully",
-      expense,
-    });
+    sendResponse(
+      res,
+      200,
+      "Expense deleted successfully",
+      expense
+    );
   } catch (error) {
-    console.error("Delete expense error:", error);
-    res.status(500).json({
-      message: "Failed to delete expense",
-    });
+    next(error);
   }
 }
