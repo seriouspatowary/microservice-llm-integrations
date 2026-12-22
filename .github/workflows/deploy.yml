@@ -65,7 +65,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # API GATEWAY
       - name: Build and Push API Gateway
         if: needs.detect-changes.outputs.gateway == 'true' || github.event_name == 'workflow_dispatch'
         uses: docker/build-push-action@v6
@@ -76,7 +75,6 @@ jobs:
             ghcr.io/seriouspatowary/micro-service-rbac/api-gateway:latest
             ghcr.io/seriouspatowary/micro-service-rbac/api-gateway:${{ github.sha }}
 
-      # AUTH SERVICE
       - name: Build and Push Auth Service
         if: needs.detect-changes.outputs.auth == 'true' || github.event_name == 'workflow_dispatch'
         uses: docker/build-push-action@v6
@@ -87,7 +85,6 @@ jobs:
             ghcr.io/seriouspatowary/micro-service-rbac/auth-service:latest
             ghcr.io/seriouspatowary/micro-service-rbac/auth-service:${{ github.sha }}
 
-      # EXPENSE SERVICE
       - name: Build and Push Expense Service
         if: needs.detect-changes.outputs.expense == 'true' || github.event_name == 'workflow_dispatch'
         uses: docker/build-push-action@v6
@@ -98,7 +95,6 @@ jobs:
             ghcr.io/seriouspatowary/micro-service-rbac/expense-service:latest
             ghcr.io/seriouspatowary/micro-service-rbac/expense-service:${{ github.sha }}
 
-      # FAKE NEWS SERVICE
       - name: Build and Push Fake News Service
         if: needs.detect-changes.outputs.fake_news == 'true' || github.event_name == 'workflow_dispatch'
         uses: docker/build-push-action@v6
@@ -124,6 +120,31 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Test VPS Connectivity
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+        run: |
+          if [ -z "$VPS_HOST" ]; then
+            echo "::error::VPS_HOST secret is missing"
+            exit 1
+          fi
+
+          echo "Checking VPS SSH connectivity..."
+
+          for attempt in 1 2 3; do
+            echo "Connection attempt $attempt of 3"
+
+            if nc -vz -w 10 "$VPS_HOST" 22; then
+              echo "VPS SSH port is reachable"
+              exit 0
+            fi
+
+            sleep 5
+          done
+
+          echo "::error::Unable to connect to VPS on port 22"
+          exit 1
+
       - name: Deploy Changed Services to VPS
         uses: appleboy/ssh-action@v1
         env:
@@ -138,6 +159,9 @@ jobs:
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           fingerprint: ${{ secrets.VPS_HOST_FINGERPRINT }}
+          port: 22
+          timeout: 60s
+          command_timeout: 10m
           envs: GATEWAY_CHANGED,AUTH_CHANGED,EXPENSE_CHANGED,FAKE_NEWS_CHANGED,FORCE_ALL
 
           script: |
@@ -163,6 +187,11 @@ jobs:
               SERVICES="$SERVICES fake-news-service"
             fi
 
+            if [ -z "$SERVICES" ]; then
+              echo "No services to deploy"
+              exit 0
+            fi
+
             echo "Deploying: $SERVICES"
 
             docker compose pull $SERVICES
@@ -170,3 +199,5 @@ jobs:
             docker compose up -d --no-deps $SERVICES
 
             docker compose ps
+
+            echo "Deployment completed successfully"
