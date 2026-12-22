@@ -1,6 +1,7 @@
 import amqp from "amqplib";
 
 const QUEUE = "expense.categorization";
+//
 
 export async function publishExpenseCreated(
   expense: { id: string; title: string }
