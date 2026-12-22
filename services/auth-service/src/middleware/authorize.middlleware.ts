@@ -22,9 +22,15 @@ export function authorizePermissions(
       );
     }
 
+    // console.log("auth.permissions:",auth.permissions)
+
+    // console.log("REWIRED PERMIISIONS:",requiredPermissions)
+
     const hasPermissions = requiredPermissions.every(
       (permission) => auth.permissions.includes(permission)
     );
+
+    // console.log("haspermssions:",hasPermissions)
 
     if (!hasPermissions) {
       return next(

@@ -4,6 +4,7 @@ export const PERMISSIONS = {
     CREATE: "users:create",
     UPDATE: "users:update",
     DELETE: "users:delete",
+    MANAGE: "users:manage",
   },
   ROLES: {
     READ: "roles:read",

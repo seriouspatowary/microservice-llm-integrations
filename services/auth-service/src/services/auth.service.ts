@@ -17,6 +17,8 @@ import {
   extendSession,
   deleteSession,
 } from "./session.service.js";
+import { PERMISSIONS } from "../constants/permissions.js";
+import type { UpdateUserInput } from "../validators/auth.schema.js";
 
 const SALT_ROUNDS = 12;
 
@@ -927,4 +929,322 @@ export async function getAllUsersService(
       hasPreviousPage: page > 1,
     },
   };
+}
+
+
+
+
+
+interface UpdateUserActor {
+  userId: string;
+  roles: string[];
+  permissions: string[];
+
+
+}
+
+interface UpdateUserActor {
+  userId: string;
+  roles: string[];
+  permissions: string[];
+}
+
+/* ---------------- UPDATE USER ---------------- */
+
+export async function updateUserService(
+  userId: string,
+  data: UpdateUserInput,
+  actor: UpdateUserActor
+): Promise<UserListRecord> {
+  if (
+    !actor.roles.includes("SUPER_ADMIN") ||
+    !actor.permissions.includes("users:manage")
+  ) {
+    throw new AppError("Insufficient permissions", 403);
+  }
+
+  if (userId === actor.userId) {
+    throw new AppError(
+      "You cannot modify your own account",
+      403
+    );
+  }
+
+  if (
+    data.roles !== undefined &&
+    !actor.permissions.includes("roles:manage")
+  ) {
+    throw new AppError(
+      "Insufficient permissions to assign roles",
+      403
+    );
+  }
+
+  if (data.permissions !== undefined) {
+    throw new AppError(
+      "Permissions must be managed through roles",
+      400
+    );
+  }
+
+  const passwordHash =
+    data.password !== undefined
+      ? await bcrypt.hash(data.password, 12)
+      : undefined;
+
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+
+    const userResult = await client.query<{
+      id: string;
+    }>(
+      `
+      SELECT id
+      FROM users
+      WHERE id = $1
+      FOR UPDATE
+      `,
+      [userId]
+    );
+
+    if (!userResult.rows[0]) {
+      throw new AppError("User not found", 404);
+    }
+
+    const protectedUser = await client.query(
+      `
+      SELECT 1
+      FROM user_roles ur
+
+      INNER JOIN roles r
+        ON r.id = ur.role_id
+
+      WHERE ur.user_id = $1
+        AND r.name = ANY($2::text[])
+      `,
+      [userId, ["ADMIN", "SUPER_ADMIN"]]
+    );
+
+    if (protectedUser.rows.length > 0) {
+      throw new AppError(
+        "Admin accounts cannot be modified",
+        403
+      );
+    }
+
+    const updateFields: string[] = [];
+    const updateValues: (string | boolean)[] = [];
+
+    if (data.name !== undefined) {
+      updateValues.push(data.name.trim());
+
+      updateFields.push(
+        `name = $${updateValues.length}`
+      );
+    }
+
+    if (data.email !== undefined) {
+      updateValues.push(
+        data.email.trim().toLowerCase()
+      );
+
+      updateFields.push(
+        `email = $${updateValues.length}`
+      );
+    }
+
+    if (passwordHash !== undefined) {
+      updateValues.push(passwordHash);
+
+      updateFields.push(
+        `password_hash = $${updateValues.length}`
+      );
+    }
+
+    if (data.is_active !== undefined) {
+      updateValues.push(data.is_active);
+
+      updateFields.push(
+        `is_active = $${updateValues.length}`
+      );
+    }
+
+    if (updateFields.length > 0) {
+      updateValues.push(userId);
+
+      await client.query(
+        `
+        UPDATE users
+        SET
+          ${updateFields.join(", ")},
+          updated_at = NOW()
+
+        WHERE id = $${updateValues.length}
+        `,
+        updateValues
+      );
+    }
+
+    /* ---------------- UPDATE ROLES ---------------- */
+
+    if (data.roles !== undefined) {
+      const requestedRoles = [...new Set(data.roles)];
+
+      const assignableRoles = [
+        "EXPENSE_USER",
+        "FAKE_NEWS_USER",
+      ];
+
+      if (
+        requestedRoles.some(
+          (role) => !assignableRoles.includes(role)
+        )
+      ) {
+        throw new AppError(
+          "One or more roles cannot be assigned",
+          403
+        );
+      }
+
+      const rolesResult = await client.query<{
+        id: string;
+        name: string;
+      }>(
+        `
+        SELECT id, name
+        FROM roles
+        WHERE name = ANY($1::text[])
+        `,
+        [requestedRoles]
+      );
+
+      if (
+        rolesResult.rows.length !==
+        requestedRoles.length
+      ) {
+        throw new AppError(
+          "One or more roles are invalid",
+          400
+        );
+      }
+
+      await client.query(
+        `
+        DELETE FROM user_roles
+        WHERE user_id = $1
+        `,
+        [userId]
+      );
+
+      await client.query(
+        `
+        INSERT INTO user_roles (
+          user_id,
+          role_id
+        )
+
+        SELECT $1, id
+        FROM roles
+        WHERE name = ANY($2::text[])
+
+        ON CONFLICT DO NOTHING
+        `,
+        [userId, requestedRoles]
+      );
+    }
+
+    /* ---------------- FETCH UPDATED USER ---------------- */
+
+    const result = await client.query<UserListRecord>(
+      `
+      SELECT
+        u.id,
+        u.name,
+        u.email,
+        u.is_active,
+
+        COALESCE(
+          array_agg(DISTINCT r.name ORDER BY r.name)
+            FILTER (WHERE r.name IS NOT NULL),
+          ARRAY[]::text[]
+        ) AS roles,
+
+        COALESCE(
+          array_agg(DISTINCT p.name ORDER BY p.name)
+            FILTER (WHERE p.name IS NOT NULL),
+          ARRAY[]::text[]
+        ) AS permissions
+
+      FROM users u
+
+      LEFT JOIN user_roles ur
+        ON ur.user_id = u.id
+
+      LEFT JOIN roles r
+        ON r.id = ur.role_id
+
+      LEFT JOIN role_permissions rp
+        ON rp.role_id = r.id
+
+      LEFT JOIN permissions p
+        ON p.id = rp.permission_id
+
+      WHERE u.id = $1
+
+      GROUP BY
+        u.id,
+        u.name,
+        u.email,
+        u.is_active
+      `,
+      [userId]
+    );
+
+    const updatedUser = result.rows[0];
+
+    if (!updatedUser) {
+      throw new AppError(
+        "Unable to fetch updated user",
+        500
+      );
+    }
+
+    if (
+      updatedUser.permissions.some(
+        (permission) =>
+          !actor.permissions.includes(permission)
+      )
+    ) {
+      throw new AppError(
+        "The update would grant unauthorized privileges",
+        403
+      );
+    }
+
+    await client.query("COMMIT");
+
+    return updatedUser;
+
+  } catch (error) {
+    await client.query("ROLLBACK");
+
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      error.code === "23505"
+    ) {
+      throw new AppError(
+        "A conflicting record already exists",
+        409
+      );
+    }
+
+    throw error;
+
+  } finally {
+    client.release();
+  }
 }

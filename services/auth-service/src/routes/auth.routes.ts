@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { login, register, refreshController, logoutController, getAllUsersController} from "../controllers/auth.controller.js";
+import { login, register, refreshController, logoutController, getAllUsersController, UpdateUsersController} from "../controllers/auth.controller.js";
 import { meController } from "../controllers/meController.controller.js";
 import { authenticate } from "../middleware/auth.middleware.js";
 import { authorizePermissions } from "../middleware/authorize.middlleware.js";
@@ -22,6 +22,12 @@ router.get(
   "/users",
   authorizePermissions(PERMISSIONS.USERS.READ),
   getAllUsersController
+);
+
+router.patch(
+  "/user/:id",
+  authorizePermissions(PERMISSIONS.USERS.MANAGE),
+  UpdateUsersController
 );
 
 

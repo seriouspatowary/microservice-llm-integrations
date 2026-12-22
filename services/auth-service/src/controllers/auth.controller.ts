@@ -8,6 +8,8 @@ import type {
 import {
   loginSchema,
   registerSchema,
+  updateUserParamsSchema,
+  updateUserSchema,
 } from "../validators/auth.schema.js";
 
 import {
@@ -16,6 +18,7 @@ import {
   logoutUser,
   refreshUser,
   registerUser,
+  updateUserService,
 } from "../services/auth.service.js";
 
 import { AppError } from "../utils/AppError.js";
@@ -224,6 +227,61 @@ export async function getAllUsersController(
       users,
       pagination
     );
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function UpdateUsersController(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    if (!req.auth) {
+      throw new AppError(
+        "Authentication required",
+        401
+      );
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+
+    const paramsValidation =
+      updateUserParamsSchema.safeParse(req.params);
+
+    if (!paramsValidation.success) {
+      throw new AppError("Invalid user ID", 400);
+    }
+
+    const validation =
+      updateUserSchema.safeParse(req.body);
+
+    if (!validation.success) {
+      throw new AppError(
+        validation.error.issues[0]?.message ||
+          "Invalid request body",
+        400
+      );
+    }
+
+    const updatedUser = await updateUserService(
+      paramsValidation.data.id,
+      validation.data,
+      {
+        userId: req.auth.sub,
+        roles: req.auth.roles,
+        permissions: req.auth.permissions,
+      }
+    );
+
+    sendResponse(
+      res,
+      200,
+      "User updated successfully",
+      updatedUser
+    );
+
   } catch (error) {
     next(error);
   }
